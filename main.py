@@ -45,6 +45,14 @@ TRUNCATION_MARKER = "[System: Your previous response was truncated"
 TRUNCATION_TIER = os.environ.get("TRUNCATION_TIER", "think")
 # Hermes compaction handoff markers (agent/context_compressor.py) that start a compacted session.
 COMPACTION_PREFIXES = ("[CONTEXT COMPACTION", "[PRIOR CONTEXT")
+# Meta's Model API (Muse Ember) only reuses a cached prompt prefix when the request carries a
+# prompt_cache_key: identical 17k-token prompts sent 1s apart got 0 cached tokens without one and
+# ~88% with one (tested 2026-11-12), and live agent steps without a key missed the cache ~18% of the
+# time. Nexus forwards the field; Hermes never sets it on the chat-completions route through here.
+# One stable key per shared prefix (a bot's system prompt), never per user or session.
+# PROMPT_CACHE_KEY=0 turns this off.
+PROMPT_CACHE_KEY = os.environ.get("PROMPT_CACHE_KEY", "1").strip().lower() not in ("0", "false", "off", "")
+PROMPT_CACHE_KEY_CHARS = int(os.environ.get("PROMPT_CACHE_KEY_CHARS", "1000"))
 
 
 def request_chars(body: dict) -> int:
@@ -207,7 +215,7 @@ async def lifespan(_: FastAPI):
             task.cancel()
         await http.aclose()
 
-app = FastAPI(title="RouteLLM Proxy", version="1.7.1", lifespan=lifespan)
+app = FastAPI(title="RouteLLM Proxy", version="1.8.0", lifespan=lifespan)
 
 def clean_headers(headers: httpx.Headers) -> dict:
     return {k: v for k, v in headers.items() if k.lower() not in HOP_BY_HOP}
@@ -382,6 +390,28 @@ def conversation_key(messages: list) -> str:
     # next compaction.
     head = first_user if first_user.startswith(COMPACTION_PREFIXES) else first_user[:1000]
     return hashlib.sha1(f"{system[:1000]}\x00{head}".encode()).hexdigest()[:12]
+
+def prompt_cache_key(messages: list) -> str | None:
+    """Stable key for one shared prompt prefix: a hash of the start of the system prompt.
+
+    The start (a bot's identity block) is the same for every session of that bot, while a date or
+    memory block further down changes per call, so the key survives both. None when there is no
+    system prompt to key on."""
+    system = next((message_text(m) for m in messages if isinstance(m, dict) and m.get("role") in ("system", "developer")), "")
+    if not system.strip():
+        return None
+    return "rl-" + hashlib.sha1(system[:PROMPT_CACHE_KEY_CHARS].encode()).hexdigest()[:16]
+
+def apply_prompt_cache_key(body: dict) -> str | None:
+    """Add prompt_cache_key to the request unless the client already sent one. Returns the key sent."""
+    if not PROMPT_CACHE_KEY:
+        return None
+    if body.get("prompt_cache_key"):
+        return str(body["prompt_cache_key"])[:64]
+    key = prompt_cache_key(body.get("messages") or [])
+    if key:
+        body["prompt_cache_key"] = key
+    return key
 
 def conv_last_tier(conv: str) -> str | None:
     entry = conv_state.get(conv)
@@ -815,6 +845,7 @@ async def chat_completions(request: Request):
     else:
         rec.update(tier=model_req, route_src="explicit")
     latency_ms = rec.get("classify_ms", 0.0)
+    rec["cache_key"] = apply_prompt_cache_key(body)
 
     is_stream = rec["stream"]
     headers = {

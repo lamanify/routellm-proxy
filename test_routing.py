@@ -344,3 +344,64 @@ class TestLamanifyTruncationAndTimeout(unittest.TestCase):
         self.assertEqual(main.first_token_timeout(small), main.FIRST_TOKEN_TIMEOUT)
         self.assertEqual(main.first_token_timeout(large), max(main.FIRST_TOKEN_TIMEOUT, main.FIRST_TOKEN_TIMEOUT_LARGE))
         self.assertEqual(main.first_token_timeout(parts), max(main.FIRST_TOKEN_TIMEOUT, main.FIRST_TOKEN_TIMEOUT_LARGE))
+
+
+class CacheKey(unittest.TestCase):
+    """prompt_cache_key: one stable key per shared prompt prefix (a bot's system prompt)."""
+    SOUL = "# Kayla (Web Designer) - Website Design & Frontend Build Agent\n" + "identity and rules. " * 80
+
+    def test_same_bot_same_key_across_sessions_and_turns(self):
+        a = main.prompt_cache_key(msgs("fix the hero", system=self.SOUL))
+        b = main.prompt_cache_key(msgs("something else entirely", "and more", system=self.SOUL))
+        self.assertEqual(a, b)
+        self.assertTrue(a.startswith("rl-") and len(a) <= 64)
+
+    def test_text_after_the_prefix_window_does_not_change_the_key(self):
+        base = self.SOUL[:main.PROMPT_CACHE_KEY_CHARS]
+        a = main.prompt_cache_key(msgs("hi", system=base + "\nNow: 2026-11-12 10:00"))
+        b = main.prompt_cache_key(msgs("hi", system=base + "\nNow: 2026-11-13 22:41 plus <memory-context>x</memory-context>"))
+        self.assertEqual(a, b)
+
+    def test_different_bots_get_different_keys(self):
+        a = main.prompt_cache_key(msgs("hi", system="# Kayla (Web Designer) ..."))
+        b = main.prompt_cache_key(msgs("hi", system="# Seo Bot ..."))
+        self.assertNotEqual(a, b)
+
+    def test_developer_role_and_content_parts(self):
+        dev = [{"role": "developer", "content": self.SOUL}, {"role": "user", "content": "hi"}]
+        parts = [{"role": "system", "content": [{"type": "text", "text": self.SOUL}]}, {"role": "user", "content": "hi"}]
+        self.assertEqual(main.prompt_cache_key(dev), main.prompt_cache_key(msgs("hi", system=self.SOUL)))
+        self.assertEqual(main.prompt_cache_key(parts), main.prompt_cache_key(dev))
+
+    def test_no_system_prompt_means_no_key(self):
+        self.assertIsNone(main.prompt_cache_key([{"role": "user", "content": "hi"}]))
+        self.assertIsNone(main.prompt_cache_key(msgs("hi", system="   ")))
+        body = {"model": "chat", "messages": [{"role": "user", "content": "hi"}]}
+        self.assertIsNone(main.apply_prompt_cache_key(body))
+        self.assertNotIn("prompt_cache_key", body)
+
+    def test_apply_adds_key_and_keeps_a_client_key(self):
+        body = {"model": "chat", "messages": msgs("hi", system=self.SOUL)}
+        key = main.apply_prompt_cache_key(body)
+        self.assertEqual(body["prompt_cache_key"], key)
+        mine = {"model": "chat", "prompt_cache_key": "client-key", "messages": msgs("hi", system=self.SOUL)}
+        self.assertEqual(main.apply_prompt_cache_key(mine), "client-key")
+        self.assertEqual(mine["prompt_cache_key"], "client-key")
+
+    def test_can_be_switched_off(self):
+        body = {"model": "chat", "messages": msgs("hi", system=self.SOUL)}
+        old = main.PROMPT_CACHE_KEY
+        main.PROMPT_CACHE_KEY = False
+        try:
+            self.assertIsNone(main.apply_prompt_cache_key(body))
+            self.assertNotIn("prompt_cache_key", body)
+        finally:
+            main.PROMPT_CACHE_KEY = old
+
+    def test_other_body_fields_are_untouched(self):
+        tools = [{"type": "function", "function": {"name": "terminal"}}]
+        body = {"model": "chat", "stream": True, "tools": tools, "messages": msgs("hi", system=self.SOUL)}
+        before = {k: v for k, v in body.items()}
+        main.apply_prompt_cache_key(body)
+        body.pop("prompt_cache_key")
+        self.assertEqual(body, before)
