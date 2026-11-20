@@ -20,7 +20,7 @@ The tiers are three Nexus combos (all Gemini Flash at low / medium / high thinki
    outputs are never cached and are counted in `GET /stats`.
 
 ## Endpoints
-- `POST /v1/chat/completions`, `GET /v1/models` (cached `MODELS_CACHE_TTL`s), `GET /health`
+- `POST /v1/chat/completions`, `GET /v1/models` (a copy refreshed in the background every `MODELS_CACHE_TTL`s; by default only the combos plus `auto`), `GET /health`
 - `POST /v1/route`: routing decision for a chat body without calling the model (used by `run_evals.py`)
 - `GET /stats`: counters (classifier failures by reason, budget fallbacks, unexpected answering models)
 
@@ -39,7 +39,8 @@ Responses carry `X-RouteLLM-Choice|Source|Latency|Attempts|Model`.
 | `ROUTE_CACHE_TTL` / `CONV_TTL` | 1800 / 21600 s | |
 | `ROUTINE_FLOOR` | 1 | inside a conversation on chat/think, a classified message goes no lower than chat (`0` = off) |
 | `EXPECTED_MODEL_SUBSTR` | gemini | `""` disables the model warning |
-| `MODELS_CACHE_TTL` | 60 s | |
+| `MODELS_CACHE_TTL` | 300 s | background refresh interval of the `/v1/models` copy |
+| `MODELS_SLIM` / `MODELS_EXTRA` / `AUTO_CONTEXT_LENGTH` | 1 / "" / 200000 | `0` = list every Nexus model; extra comma-separated ids to keep; context length reported for `auto` |
 | `FIRST_TOKEN_TIMEOUT`, `STALL_RETRIES`, `HEDGE_AFTER`, `STREAM_READ_TIMEOUT` | 60 / 2 / 15 / 180 | upstream stall handling |
 | `TURSO_URL`, `TURSO_AUTH_TOKEN` | | classification telemetry |
 

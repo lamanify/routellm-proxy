@@ -91,7 +91,14 @@ PREFILTER = os.environ.get("PREFILTER", "1") != "0"
 CONTEXT_ROUTING = os.environ.get("CONTEXT_ROUTING", "1") != "0"
 # Warn when the model that actually answered does not contain this text ("" disables).
 EXPECTED_MODEL = os.environ.get("EXPECTED_MODEL_SUBSTR", "gemini").lower()
-MODELS_CACHE_TTL = float(os.environ.get("MODELS_CACHE_TTL", "60"))
+# GET /v1/models answers from a copy that a background task refreshes every MODELS_CACHE_TTL seconds, so no client
+# ever waits for Nexus (its full list is ~320 KB and takes 1-5 s to build). With MODELS_SLIM the copy holds only
+# the combos plus the `auto` alias (what RouteLLM clients actually use) instead of every provider model.
+# AUTO_CONTEXT_LENGTH is what clients are told about `auto`; 200000 is what Hermes assumed before the alias was listed.
+MODELS_CACHE_TTL = float(os.environ.get("MODELS_CACHE_TTL", "300"))
+MODELS_SLIM = os.environ.get("MODELS_SLIM", "1") != "0"
+MODELS_EXTRA = [m.strip() for m in os.environ.get("MODELS_EXTRA", "").split(",") if m.strip()]
+AUTO_CONTEXT_LENGTH = int(os.environ.get("AUTO_CONTEXT_LENGTH", "200000"))
 
 TIERS = ("routine", "chat", "think")
 if DEFAULT_TIER not in TIERS:
@@ -208,14 +215,16 @@ async def lifespan(_: FastAPI):
         limits=httpx.Limits(max_connections=100, max_keepalive_connections=20),
         transport=httpx.AsyncHTTPTransport(retries=1),  # retries connect errors only
     )
+    refresher = asyncio.create_task(models_refresher())
     try:
         yield
     finally:
+        refresher.cancel()
         for task in list(background):
             task.cancel()
         await http.aclose()
 
-app = FastAPI(title="RouteLLM Proxy", version="1.8.0", lifespan=lifespan)
+app = FastAPI(title="RouteLLM Proxy", version="1.9.0", lifespan=lifespan)
 
 def clean_headers(headers: httpx.Headers) -> dict:
     return {k: v for k, v in headers.items() if k.lower() not in HOP_BY_HOP}
@@ -795,6 +804,60 @@ def check_model(rec: dict, model: str | None):
 models_cache: dict = {"entry": None, "at": 0.0}
 models_lock = asyncio.Lock()
 
+def slim_models(payload: dict) -> dict:
+    """Keep the combos, any MODELS_EXTRA ids and an `auto` entry. Anything unexpected returns the list untouched,
+    so a change in Nexus's format can never leave clients with an empty list."""
+    data = payload.get("data") if isinstance(payload, dict) else None
+    if not isinstance(data, list):
+        return payload
+    keep = [m for m in data if isinstance(m, dict) and (m.get("owned_by") == "combo" or m.get("id") in MODELS_EXTRA)]
+    if not keep or any(m.get("id") == "auto" for m in keep):
+        return payload if not keep else {**payload, "data": keep}
+    base = next((m for m in keep if m.get("id") == "chat"), keep[0])
+    auto = {**base, "id": "auto", "owned_by": "routellm", "context_length": AUTO_CONTEXT_LENGTH}
+    if isinstance(base.get("capabilities"), dict):
+        auto["capabilities"] = {**base["capabilities"], "contextWindow": AUTO_CONTEXT_LENGTH}
+    return {**payload, "data": [auto] + keep}
+
+def static_models() -> tuple:
+    """Last resort when nothing was ever fetched: the three tiers plus `auto`."""
+    data = [{"id": i, "object": "model", "owned_by": "routellm", "context_length": AUTO_CONTEXT_LENGTH}
+            for i in ("auto",) + TIERS]
+    return (json.dumps({"object": "list", "data": data}).encode(), 200, {}, "application/json")
+
+async def refresh_models() -> bool:
+    """Fetch the list from Nexus into the cache. One fetch at a time. Keeps the last good copy on any failure."""
+    async with models_lock:
+        try:
+            resp = await http.get(f"{UPSTREAM}/models", headers={"Authorization": f"Bearer {NEXUS_KEY}", "Accept-Encoding": "identity"})
+        except httpx.HTTPError:
+            stats["models_stale"] += 1  # upstream down: keep serving the last good list
+            return False
+        if resp.status_code != 200:
+            stats["models_stale"] += 1
+            return False
+        content = resp.content
+        if MODELS_SLIM:
+            try:
+                content = json.dumps(slim_models(json.loads(content)), separators=(",", ":")).encode()
+            except ValueError:
+                pass  # not JSON: pass it through as before
+        models_cache["entry"] = (content, resp.status_code, clean_headers(resp.headers), resp.headers.get("content-type", "application/json"))
+        models_cache["at"] = time.time()
+        return True
+
+async def models_refresher():
+    """Warm the list at start-up, then refresh it every MODELS_CACHE_TTL seconds."""
+    while True:
+        try:
+            await refresh_models()
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:  # never let the loop die
+            stats["models_stale"] += 1
+            print(f"[RouteLLM] models refresh failed: {e!r}")
+        await asyncio.sleep(max(MODELS_CACHE_TTL, 5.0))
+
 @app.get("/health")
 def health():
     return {"status": "ok", "service": "routellm-proxy"}
@@ -805,19 +868,12 @@ def get_stats():
 
 @app.get("/v1/models")
 async def list_models():
-    async with models_lock:  # one upstream fetch at a time; the rest read the cache
-        entry = models_cache["entry"]
-        if entry is None or time.time() - models_cache["at"] >= MODELS_CACHE_TTL:
-            try:
-                resp = await http.get(f"{UPSTREAM}/models", headers={"Authorization": f"Bearer {NEXUS_KEY}", "Accept-Encoding": "identity"})
-            except httpx.HTTPError:
-                if entry is None:
-                    raise
-                stats["models_stale"] += 1  # upstream down: serve the last good list
-            else:
-                entry = (resp.content, resp.status_code, clean_headers(resp.headers), resp.headers.get("content-type", "application/json"))
-                if resp.status_code == 200:
-                    models_cache["entry"], models_cache["at"] = entry, time.time()
+    entry = models_cache["entry"]
+    if entry is None:  # only before the first refresh finished (start-up) or if Nexus has never answered
+        await refresh_models()
+        entry = models_cache["entry"] or (static_models() if MODELS_SLIM else None)
+        if entry is None:
+            return JSONResponse({"error": {"message": "upstream model list unavailable"}}, status_code=502)
     content, status, headers, media_type = entry
     return Response(content=content, status_code=status, headers=headers, media_type=media_type)
 

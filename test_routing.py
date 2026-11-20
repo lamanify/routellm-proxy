@@ -405,3 +405,116 @@ class CacheKey(unittest.TestCase):
         main.apply_prompt_cache_key(body)
         body.pop("prompt_cache_key")
         self.assertEqual(body, before)
+
+
+def _nexus_list():
+    chat = {"id": "chat", "object": "model", "owned_by": "combo", "context_length": 1000000,
+            "capabilities": {"tools": True, "contextWindow": 1000000}}
+    return {"object": "list", "data": [
+        {"id": "ag/gemini-4-carbon", "object": "model", "owned_by": "ag", "context_length": 1000000},
+        chat,
+        {"id": "CLD/some-model", "object": "model", "owned_by": "CLD", "context_length": 128000},
+        {"id": "routine", "object": "model", "owned_by": "combo", "context_length": 1000000},
+    ]}
+
+
+class NexusResp:
+    def __init__(self, payload, status=200):
+        self.content = payload if isinstance(payload, bytes) else __import__("json").dumps(payload).encode()
+        self.status_code, self.headers = status, {"content-type": "application/json", "content-length": "1"}
+
+
+class NexusHttp:
+    def __init__(self, result): self.result, self.calls = result, 0
+    async def get(self, url, headers=None):
+        self.calls += 1
+        if isinstance(self.result, Exception): raise self.result
+        return self.result
+
+
+class ModelsList(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        main.models_cache.update(entry=None, at=0.0); main.stats.clear()
+        self.saved = (main.MODELS_SLIM, main.MODELS_EXTRA, main.AUTO_CONTEXT_LENGTH, getattr(main, "http", None))
+        main.MODELS_SLIM, main.MODELS_EXTRA, main.AUTO_CONTEXT_LENGTH = True, [], 200000
+
+    def tearDown(self):
+        main.MODELS_SLIM, main.MODELS_EXTRA, main.AUTO_CONTEXT_LENGTH, main.http = self.saved
+
+    def ids(self, out): return [m["id"] for m in out["data"]]
+
+    def test_keeps_combos_and_adds_auto(self):
+        out = main.slim_models(_nexus_list())
+        self.assertEqual(self.ids(out), ["auto", "chat", "routine"])
+        self.assertEqual(out["object"], "list")
+
+    def test_auto_carries_the_configured_context_length(self):
+        auto = main.slim_models(_nexus_list())["data"][0]
+        self.assertEqual((auto["owned_by"], auto["context_length"]), ("routellm", 200000))
+        self.assertEqual(auto["capabilities"]["contextWindow"], 200000)
+        self.assertTrue(auto["capabilities"]["tools"])
+
+    def test_original_entries_are_not_modified(self):
+        src = _nexus_list(); main.slim_models(src)
+        self.assertEqual(src["data"][1]["context_length"], 1000000)
+        self.assertEqual(src["data"][1]["capabilities"]["contextWindow"], 1000000)
+
+    def test_extra_ids_are_kept(self):
+        main.MODELS_EXTRA = ["ag/gemini-4-carbon"]
+        self.assertEqual(self.ids(main.slim_models(_nexus_list())), ["auto", "ag/gemini-4-carbon", "chat", "routine"])
+
+    def test_no_combos_leaves_the_list_untouched(self):
+        src = {"object": "list", "data": [{"id": "x", "owned_by": "CLD"}]}
+        self.assertEqual(main.slim_models(src), src)
+
+    def test_unexpected_shapes_pass_through(self):
+        for src in ({"error": "nope"}, {"data": "x"}, [], {"data": [1, None]}):
+            self.assertEqual(main.slim_models(src), src)
+
+    def test_auto_is_not_duplicated(self):
+        src = _nexus_list(); src["data"].append({"id": "auto", "owned_by": "combo", "context_length": 5})
+        out = main.slim_models(src)
+        self.assertEqual(self.ids(out).count("auto"), 1)
+
+    async def test_refresh_stores_the_slim_copy(self):
+        main.http = NexusHttp(NexusResp(_nexus_list()))
+        self.assertTrue(await main.refresh_models())
+        body = __import__("json").loads(main.models_cache["entry"][0])
+        self.assertEqual(self.ids(body), ["auto", "chat", "routine"])
+        self.assertNotIn("content-length", main.models_cache["entry"][2])
+
+    async def test_slim_off_stores_the_full_list(self):
+        main.MODELS_SLIM = False
+        main.http = NexusHttp(NexusResp(_nexus_list()))
+        await main.refresh_models()
+        self.assertEqual(len(__import__("json").loads(main.models_cache["entry"][0])["data"]), 4)
+
+    async def test_failed_refresh_keeps_the_last_good_copy(self):
+        main.http = NexusHttp(NexusResp(_nexus_list())); await main.refresh_models()
+        good = main.models_cache["entry"]
+        import httpx
+        for bad in (httpx.ConnectError("down"), NexusResp({"error": "x"}, 500)):
+            main.http = NexusHttp(bad)
+            self.assertFalse(await main.refresh_models())
+            self.assertIs(main.models_cache["entry"], good)
+        self.assertEqual(main.stats["models_stale"], 2)
+
+    async def test_request_is_served_from_cache_without_calling_nexus(self):
+        main.http = NexusHttp(NexusResp(_nexus_list())); await main.refresh_models()
+        main.http.calls = 0
+        resp = await main.list_models()
+        self.assertEqual(main.http.calls, 0)
+        self.assertEqual(self.ids(__import__("json").loads(resp.body)), ["auto", "chat", "routine"])
+
+    async def test_cold_start_with_nexus_down_still_lists_the_tiers(self):
+        import httpx
+        main.http = NexusHttp(httpx.ConnectError("down"))
+        resp = await main.list_models()
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(self.ids(__import__("json").loads(resp.body)), ["auto", "routine", "chat", "think"])
+
+    async def test_cold_start_with_nexus_down_and_slim_off_is_a_502(self):
+        import httpx
+        main.MODELS_SLIM = False
+        main.http = NexusHttp(httpx.ConnectError("down"))
+        self.assertEqual((await main.list_models()).status_code, 502)
