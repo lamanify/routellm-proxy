@@ -43,6 +43,10 @@ LARGE_REQUEST_CHARS = int(os.environ.get("LARGE_REQUEST_CHARS", "150000"))
 # largest output budget: inheriting a low-thinking tier (8k cap) cannot finish a long answer.
 TRUNCATION_MARKER = "[System: Your previous response was truncated"
 TRUNCATION_TIER = os.environ.get("TRUNCATION_TIER", "think")
+# Hermes scheduled cron jobs start with this banner. Nobody waits on them, so they go straight to the
+# Nexus combo named here (e.g. an eco-tier model at the same effort) without classifying. Empty = off.
+CRON_MARKER = "[IMPORTANT: You are running as a scheduled cron job"
+CRON_COMBO = os.environ.get("CRON_COMBO", "cron").strip()
 # Hermes compaction handoff markers (agent/context_compressor.py) that start a compacted session.
 COMPACTION_PREFIXES = ("[CONTEXT COMPACTION", "[PRIOR CONTEXT")
 # Meta's Model API (Muse Ember) only reuses a cached prompt prefix when the request carries a
@@ -224,7 +228,7 @@ async def lifespan(_: FastAPI):
             task.cancel()
         await http.aclose()
 
-app = FastAPI(title="RouteLLM Proxy", version="1.9.0", lifespan=lifespan)
+app = FastAPI(title="RouteLLM Proxy", version="1.10.0", lifespan=lifespan)
 
 def clean_headers(headers: httpx.Headers) -> dict:
     return {k: v for k, v in headers.items() if k.lower() not in HOP_BY_HOP}
@@ -612,6 +616,8 @@ async def route_request(messages: list, client_ip: str = "") -> dict:
         return d
     if any(marker in last_user for marker in UNCLASSIFIED_CHAT_MARKERS) or last_user.lstrip().startswith(UNCLASSIFIED_CHAT_PREFIXES):
         return {**d, "tier": "chat", "src": "background"}
+    if CRON_COMBO and last_user.lstrip().startswith(CRON_MARKER):
+        return {**d, "tier": CRON_COMBO, "src": "rule", "reason": "cron"}
     if last_user.lstrip().startswith(TRUNCATION_MARKER) and TRUNCATION_TIER in TIERS:
         return {**d, "tier": TRUNCATION_TIER, "src": "rule", "reason": "truncation_continuation"}
 
