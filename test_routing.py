@@ -92,9 +92,13 @@ class Prefilter(unittest.TestCase):
         for t in ("hi can you audit the server", "thanks, now deploy the website to production", "ping the database and report replication lag"):
             self.assertIsNone(main.prefilter(t, ""), t)
     def test_continuations(self):
-        for t in ("continue", "Approved, deploy it", "yes", "go ahead", "fix it", "yes please deploy it", "try again", "do it now"):
+        for t in ("yes", "try again", "retry", "ok", "approved"):
             self.assertEqual(main.prefilter(t, "")[0], "inherit", t)
         self.assertEqual(main.prefilter("looks good to me", ""), ("inherit", "routine"))
+    def test_execution_go_aheads(self):
+        for t in ("go", "ok go", "proceed", "carry it out", "do it now", "fix it", "Approved, deploy it",
+                  "yes please deploy it", "execute the plan", "go ahead and apply the changes", "continue"):
+            self.assertEqual(main.prefilter(t, "")[0], "exec", t)
     def test_not_continuations(self):
         for t in ("deploy the website", "fix the checkout bug in the cart", "yes but first audit the db"):
             self.assertIsNone(main.prefilter(t, ""), t)
@@ -132,22 +136,32 @@ class Routing(unittest.IsolatedAsyncioTestCase):
     async def test_inherit_conversation_tier(self):
         d1 = await main.route_request(msgs("audit our ingress for ssl flaws"))
         self.assertEqual((d1["tier"], d1["src"]), ("think", "llm"))
-        d2 = await main.route_request(msgs("audit our ingress for ssl flaws", "continue"))
+        d2 = await main.route_request(msgs("audit our ingress for ssl flaws", "try again"))
         self.assertEqual((d2["tier"], d2["src"], len(self.calls)), ("think", "inherit", 1))
         d3 = await main.route_request(msgs("audit our ingress for ssl flaws", "[System note: gateway restarted]"))
         self.assertEqual((d3["tier"], d3["src"]), ("think", "inherit"))
+
+    async def test_execution_after_think_drops_to_chat(self):
+        d1 = await main.route_request(msgs("audit our ingress and plan the fix"))
+        self.assertEqual(d1["tier"], "think")
+        for cmd in ("go", "ok go", "proceed", "carry it out", "fix it now", "execute the plan", "continue"):
+            d2 = await main.route_request(msgs("audit our ingress and plan the fix", cmd))
+            self.assertEqual((d2["tier"], d2["src"], d2["reason"]), ("chat", "rule", "execution"), cmd)
+        # Subsequent async completion notice inherits the new chat tier, not think.
+        d3 = await main.route_request(msgs("audit our ingress and plan the fix", "ok go", "[ASYNC DELEGATION BATCH COMPLETE — deleg_1]"))
+        self.assertEqual((d3["tier"], d3["src"]), ("chat", "inherit"))
 
     async def test_thanks_does_not_reset_tier(self):
         await main.route_request(msgs("audit our ingress"))
         d = await main.route_request(msgs("audit our ingress", "thanks!"))
         self.assertEqual((d["tier"], d["src"]), ("routine", "rule"))
-        d = await main.route_request(msgs("audit our ingress", "thanks!", "continue"))
+        d = await main.route_request(msgs("audit our ingress", "thanks!", "yes"))
         self.assertEqual(d["tier"], "think")
 
     async def test_conversations_are_isolated(self):
         self.result = ("think", "ok"); await main.route_request(msgs("a heavy audit", system="botA"))
         self.result = ("routine", "ok"); await main.route_request(msgs("a light question", system="botB"))
-        self.assertEqual((await main.route_request(msgs("a heavy audit", "continue", system="botA")))["tier"], "think")
+        self.assertEqual((await main.route_request(msgs("a heavy audit", "yes", system="botA")))["tier"], "think")
         self.assertEqual((await main.route_request(msgs("a light question", "continue", system="botB")))["tier"], "routine")
 
     async def test_cache_key_includes_conversation(self):

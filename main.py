@@ -164,26 +164,30 @@ JEV_CRITERIA = {
                      "is the site up now?", "ok terima kasih"],
     },
     "chat": {
-        "what": "One bounded task: answer a question or give an opinion, explain something, write or draft copy, a "
-                "post or an email, summarise, make one specific edit such as changing a link, text, colour, "
-                "spacing, image or setting, or follow up on earlier work: finish what is left, look again at "
-                "something still wrong, or check a page or the work done.",
+        "what": "One bounded task or executing already-decided work: answer a factual question, explain something, "
+                "write or draft copy, a post or an email, summarise, make specific edits (changing links, text, "
+                "colours, spacing, images, templates or settings), carry out or apply fixes from an agreed plan, "
+                "audit or checklist, or follow up on earlier work: finish what is left, look again at something "
+                "still wrong, or check a page or the work done.",
         "not_for": "Pure acknowledgments and one-fact lookups (routine). Finding out why something is broken or "
-                   "slow, audits, plans, building new pages or workflows, tests, or work across many pages or "
-                   "systems (think).",
+                   "slow, audits, architecture or project planning, trade-off or risk questions asking why one "
+                   "approach was chosen or what could go wrong, building brand-new pages or workflows from scratch "
+                   "without a plan yet, or running full test suites (think).",
         "examples": ["redirect the hero button to WhatsApp", "draft a follow-up email to the client",
                      "explain how this pricing works", "add more padding under the hero section",
-                     "tolong tukar warna butang jadi hijau", "what about the other changes I asked for, done yet?",
-                     "the about page still shows the old photo", "check again"],
+                     "tolong tukar warna butang jadi hijau", "fix all 5 issues from the audit now",
+                     "execute the remaining checklist items on staging", "check again"],
     },
     "think": {
-        "what": "Heavy or multi-step work: finding out why something is broken, wrong or slow and fixing it, audits "
-                "and reviews of many pages, sites or systems, strategy, architecture or project plans, building new "
-                "pages, sections, decks or workflows, running tests, or carrying out a multi-step plan.",
-        "not_for": "A single specific edit, draft, explanation or lookup, even if the message is long (chat or "
-                   "routine).",
+        "what": "Deep reasoning, planning, or investigation: finding out why something is broken, wrong or slow, "
+                "audits and reviews of many pages, sites or systems, strategy, architecture or project plans, "
+                "questions asking why a technical decision was made, comparing options, or assessing risks and "
+                "trade-offs, or designing and building new pages, sections, decks or workflows from scratch.",
+        "not_for": "Executing or applying edits from an already-decided plan, audit or checklist (chat), or a "
+                   "single specific edit, draft, simple explanation or lookup (chat or routine).",
         "examples": ["why is the contact form not sending emails?", "audit all landing pages for SEO issues",
                      "plan the migration of our client sites to the new server",
+                     "why did you choose option A over option B and what are the risks?",
                      "build a new pricing page from this brief", "kenapa page checkout error? check dan betulkan"],
     },
 }
@@ -196,13 +200,15 @@ JEV_QUESTIONS = {
         "instructions": "Is the `request` only a short reply that lets the assistant carry on with its previous task, "
                         "without asking for anything new?",
         "criteria": {
-            "true": {"what": "A bare go-ahead, answer or piece of data the assistant asked for: yes, ok, done, try "
-                             "again, a choice between offered options, or a value, name, ID or link given with no "
+            "true": {"what": "A bare answer or piece of data the assistant asked for: yes, ok, done, try again, "
+                             "a choice between offered options, or a value, name, ID or link given with no "
                              "instruction of its own.",
-                     "examples": ["ya", "option 2", "done", "go ahead", "the account is under Lamanify", "the second one"]},
-            "false": {"what": "A message that asks for something itself: a new task, a question, a correction or a "
-                              "change, even a very short one.",
-                      "examples": ["give me the link", "remove the banner", "why is it slow?", "draft the email first"]},
+                     "examples": ["ya", "option 2", "done", "the account is under Lamanify", "the second one"]},
+            "false": {"what": "A message that asks for something itself: a new task, a question, a correction, a "
+                              "change, or an instruction to execute, apply, fix or carry out a plan, even a very "
+                              "short one.",
+                      "examples": ["give me the link", "remove the banner", "why is it slow?", "draft the email first",
+                                   "go ahead and apply the changes"]},
         },
     },
 }
@@ -363,17 +369,19 @@ SOCIAL_RE = re.compile(
     r"|thanks?(?: you)?(?: (?:a lot|so much|very much|again|received|noted|man|mate|bro))?|thank you(?: so much| very much)?|thx|ty|cheers|many thanks"
     r"|got it|noted|received|understood|cool|nice|great|awesome|perfect|will do|(?:ok|okay),? thanks?)"
     r"(?:\s+(?:there|all|team|everyone|guys))?(?:\s+[a-z]{2,12})?$")
-CONTINUE_WORDS = frozenset("""continue go on ahead proceed carry keep going yes yep yeah yup ok okay sure approved approve confirmed confirm
-    do it that this ship deploy retry try again fix apply run please pls now then and the plan lgtm looks good sounds to me""".split())
-CONTINUE_SIGNALS = frozenset("""continue go proceed carry keep yes yep yeah yup ok okay sure approved approve confirmed confirm
-    do ship deploy retry try fix apply run lgtm looks sounds""".split())
+EXEC_SIGNALS = frozenset("""go proceed carry execute do fix apply ship deploy run implement start begin continue keep""".split())
+EXEC_WORDS = frozenset("""go on ahead proceed carry out execute do it all of them that this ship deploy fix apply run implement start begin
+    continue keep going yes yep yeah yup ok okay sure approved approve confirmed confirm please pls now then and the plan changes edits fixes items tasks checklist""".split())
+CONTINUE_EXEC_WORDS = frozenset("""continue keep going please pls now ok okay yes yep yeah yup sure""".split())
+CONTINUE_SIGNALS = frozenset("""yes yep yeah yup ok okay sure approved approve confirmed confirm retry try lgtm looks sounds""".split())
+CONTINUE_WORDS = frozenset("""yes yep yeah yup ok okay sure approved approve confirmed confirm retry try again please pls now lgtm looks good sounds to me it that this""".split())
 STACK_RE = re.compile(
     r"Traceback \(most recent call last\)|\bStack trace:|PHP (?:Fatal|Parse) error|Fatal error: Uncaught|Exception in thread"
     r"|\bpanic: |Segmentation fault|OOMKilled|File \"[^\"\n]+\", line \d+|(?:^|\n)\s*at [\w.$<>]+ \([^)\n]+:\d+:\d+\)"
     r"|(?:^|\n)#\d+ [^\n]*\.php")
 
 def prefilter(instruction: str, context: str) -> tuple[str, str] | None:
-    """Cheap rules for obvious cases. Returns ("tier", <tier>) or ("inherit", <tier if no history>)."""
+    """Cheap rules for obvious cases. Returns ("tier", <tier>), ("exec", <hint>), or ("inherit", <tier if no history>)."""
     flat = re.sub(r"[^\w\s]|_", " ", instruction.lower())
     flat = re.sub(r"\s+", " ", flat).strip()
     words = flat.split()
@@ -385,6 +393,8 @@ def prefilter(instruction: str, context: str) -> tuple[str, str] | None:
         return "tier", "think"
     if len(words) <= 5 and SOCIAL_RE.match(flat):
         return "tier", "routine"
+    if len(words) <= 7 and all(w in EXEC_WORDS for w in words) and any(w in EXEC_SIGNALS for w in words):
+        return "exec", "routine_ok" if all(w in CONTINUE_EXEC_WORDS for w in words) else "chat"
     if len(words) <= 6 and all(w in CONTINUE_WORDS for w in words) and any(w in CONTINUE_SIGNALS for w in words):
         return "inherit", "routine" if words[0] in ("lgtm", "looks", "sounds") else DEFAULT_TIER
     return None
@@ -648,6 +658,11 @@ async def route_request(messages: list, client_ip: str = "", reasoning_effort: s
             if hit[1] != "routine":
                 conv_set(conv, hit[1])
             return {**d, "tier": hit[1], "src": "rule"}
+        if hit and hit[0] == "exec":
+            tier = "routine" if previous == "routine" and hit[1] == "routine_ok" else "chat"
+            if tier != "routine":
+                conv_set(conv, tier)
+            return {**d, "tier": tier, "src": "rule", "reason": "execution"}
         if hit and hit[0] == "inherit" and (previous or not context):
             return {**d, "tier": previous or hit[1], "src": "inherit", "reason": "continuation"}
 
