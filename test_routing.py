@@ -518,3 +518,21 @@ class ModelsList(unittest.IsolatedAsyncioTestCase):
         main.MODELS_SLIM = False
         main.http = NexusHttp(httpx.ConnectError("down"))
         self.assertEqual((await main.list_models()).status_code, 502)
+
+    async def test_explicit_reasoning_effort_routes_without_classifier(self):
+        msgs = [{"role": "user", "content": "Execute the remaining 25 staging checklist items and audit every page"}]
+        d_low = await main.route_request(msgs, reasoning_effort="low")
+        self.assertEqual(d_low["tier"], "chat")
+        self.assertEqual(d_low["src"], "rule")
+        self.assertEqual(d_low["reason"], "effort_low")
+
+        d_min = await main.route_request(msgs, reasoning_effort="minimal")
+        self.assertEqual(d_min["tier"], "routine")
+        self.assertEqual(d_min["reason"], "effort_minimal")
+
+        d_high = await main.route_request([{"role": "user", "content": "ok"}], reasoning_effort="high")
+        self.assertEqual(d_high["tier"], "think")
+        self.assertEqual(d_high["reason"], "effort_high")
+
+        self.assertEqual(main.request_reasoning_effort({"reasoning_effort": "low"}), "low")
+        self.assertEqual(main.request_reasoning_effort({"reasoning": {"effort": "high"}}), "high")

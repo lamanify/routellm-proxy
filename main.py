@@ -105,6 +105,9 @@ MODELS_EXTRA = [m.strip() for m in os.environ.get("MODELS_EXTRA", "").split(",")
 AUTO_CONTEXT_LENGTH = int(os.environ.get("AUTO_CONTEXT_LENGTH", "200000"))
 
 TIERS = ("routine", "chat", "think")
+# Explicit reasoning_effort from callers (e.g. Hermes subagents sending reasoning_effort="low")
+# maps straight to the matching combo so 9router's combo suffix never overrides a requested low tier to high.
+EFFORT_TIERS = {"none": "routine", "minimal": "routine", "low": "chat", "high": "think", "xhigh": "think"}
 if DEFAULT_TIER not in TIERS:
     DEFAULT_TIER = "chat"
 
@@ -606,7 +609,14 @@ async def run_classification(key: str, conv: str, instruction: str, context: str
     finally:
         inflight.pop(key, None)
 
-async def route_request(messages: list, client_ip: str = "") -> dict:
+def request_reasoning_effort(body: dict) -> str:
+    raw = body.get("reasoning_effort")
+    if not raw and isinstance(body.get("reasoning"), dict):
+        raw = body["reasoning"].get("effort")
+    return str(raw or "").strip().lower()
+
+
+async def route_request(messages: list, client_ip: str = "", reasoning_effort: str = "") -> dict:
     """Pick a tier for a chat request. Never waits more than CLASSIFIER_BUDGET for the LLM."""
     conv = conversation_key(messages)
     last_user = next((message_text(m) for m in reversed(messages) if m.get("role") == "user"), "")
@@ -620,6 +630,9 @@ async def route_request(messages: list, client_ip: str = "") -> dict:
         return {**d, "tier": CRON_COMBO, "src": "rule", "reason": "cron"}
     if last_user.lstrip().startswith(TRUNCATION_MARKER) and TRUNCATION_TIER in TIERS:
         return {**d, "tier": TRUNCATION_TIER, "src": "rule", "reason": "truncation_continuation"}
+    effort = str(reasoning_effort or "").strip().lower()
+    if effort in EFFORT_TIERS:
+        return {**d, "tier": EFFORT_TIERS[effort], "src": "rule", "reason": f"effort_{effort}"}
 
     previous = conv_last_tier(conv)
     if CONTEXT_ROUTING:
@@ -887,7 +900,7 @@ async def list_models():
 async def route_only(request: Request):
     """Routing decision for a chat request body, without calling the model (used by run_evals.py)."""
     body = await request.json()
-    d = await route_request(body.get("messages") or [], request.client.host if request.client else "")
+    d = await route_request(body.get("messages") or [], request.client.host if request.client else "", request_reasoning_effort(body))
     return {"route": d["tier"], "src": d["src"], "reason": d["reason"], "classify_ms": d["classify_ms"], "conversation": d["conv"]}
 
 @app.post("/v1/chat/completions")
@@ -899,7 +912,7 @@ async def chat_completions(request: Request):
     rec = {"stream": bool(body.get("stream", False)), "model_req": model_req}
 
     if model_req in ["auto", "default", "chat", "routellm"]:
-        d = await route_request(body.get("messages") or [], request.client.host if request.client else "")
+        d = await route_request(body.get("messages") or [], request.client.host if request.client else "", request_reasoning_effort(body))
         chosen = d["tier"]
         rec.update(conv=d["conv"], tier=chosen, route_src=d["src"], fallback_reason=d["reason"] if d["src"] == "fallback" else None,
                    route_reason=d["reason"] if d["src"] != "fallback" else None, classify_ms=d["classify_ms"], input_chars=d["input_chars"], prompt=d["prompt"])
