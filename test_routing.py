@@ -192,6 +192,41 @@ class Routing(unittest.IsolatedAsyncioTestCase):
         for t in ('I have invoked the "x" skill before', "[IMPORTANT: something else] hi"):
             self.assertEqual(main.unwrap_skill_invocation(t), (False, t))
 
+    NOTICE = ("[Your active task list was preserved across context compression]\n"
+              "- [>] 1. Inspect workflow and change controls (in_progress)\n- [ ] 2. Test and verify workflow safeguards (pending)\n\n"
+              "[Skills pruned during compression — reload before acting on these tasks]\n"
+              "The task list above crossed the compression boundary verbatim, but the skill instructions that governed it were pruned. "
+              "Before executing any preserved task that depends on these skills, reload them first: skill_view(name='n8n'). "
+              "After reloading, re-check that each pending task is still justified — findings recorded before the boundary may have invalidated it.")
+
+    def test_strip_task_list_notice(self):
+        self.assertEqual(main.strip_task_list_notice(self.NOTICE),
+                         ("", "Inspect workflow and change controls; Test and verify workflow safeguards"))
+        self.assertEqual(main.strip_task_list_notice("Yes approve.\n\n" + self.NOTICE)[0], "Yes approve.")
+        self.assertEqual(main.strip_task_list_notice(self.NOTICE + "\n\nthen fix the footer")[0], "then fix the footer")
+        no_skills = self.NOTICE.split("\n\n[Skills pruned")[0]  # notice without the pruned-skills block
+        self.assertEqual(main.strip_task_list_notice("done? " + no_skills)[0], "done?")
+        self.assertEqual(main.strip_task_list_notice("plain message"), ("plain message", None))
+
+    async def test_compression_notice_inherits_the_conversation_tier(self):
+        await main.route_request(msgs("audit our ingress for ssl flaws", system="botC"))  # conversation on think
+        n = len(self.calls)
+        d = await main.route_request(msgs("audit our ingress for ssl flaws", self.NOTICE, system="botC"))
+        self.assertEqual((d["tier"], d["src"], d["reason"], len(self.calls)), ("think", "inherit", "compression_notice", n))
+
+    async def test_compression_notice_without_a_tier_judges_the_task_list_not_the_boilerplate(self):
+        self.result = ("chat", "ok")
+        d = await main.route_request(msgs(self.NOTICE, system="botNew"))
+        self.assertEqual((d["tier"], d["src"]), ("chat", "llm"))
+        self.assertEqual(self.calls, [("Inspect workflow and change controls; Test and verify workflow safeguards", "")])
+
+    async def test_user_words_next_to_the_notice_are_the_request(self):
+        await main.route_request(msgs("audit our ingress for ssl flaws", system="botD"))
+        self.result = ("routine", "ok")
+        d = await main.route_request(msgs("audit our ingress for ssl flaws", "why is the contact form not sending emails?\n\n" + self.NOTICE, system="botD"))
+        self.assertEqual(self.calls[-1], ("why is the contact form not sending emails?", ""))
+        self.assertEqual(d["src"], "llm")
+
     async def test_conversations_are_isolated(self):
         self.result = ("think", "ok"); await main.route_request(msgs("a heavy audit", system="botA"))
         self.result = ("routine", "ok"); await main.route_request(msgs("a light question", system="botB"))

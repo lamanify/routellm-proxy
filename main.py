@@ -247,7 +247,7 @@ async def lifespan(_: FastAPI):
             task.cancel()
         await http.aclose()
 
-app = FastAPI(title="RouteLLM Proxy", version="1.10.1", lifespan=lifespan)
+app = FastAPI(title="RouteLLM Proxy", version="1.10.2", lifespan=lifespan)
 
 def clean_headers(headers: httpx.Headers) -> dict:
     return {k: v for k, v in headers.items() if k.lower() not in HOP_BY_HOP}
@@ -448,6 +448,24 @@ def apply_prompt_cache_key(body: dict) -> str | None:
     if key:
         body["prompt_cache_key"] = key
     return key
+
+# After a compaction Hermes appends a notice to the next user message (agent/context_compressor.py):
+#   [Your active task list was preserved across context compression]\n- [>] 1. <task> (in_progress)\n- [ ] 2. ...
+#   [Skills pruned during compression — reload before acting on these tasks]\n<one line: reload skill_view(...) ...>
+# It is Hermes talking, not a request, but it was classified like one: 242 of 2,563 real messages (9%) were
+# routed on the task-list wording and skill_view() boilerplate, chat or think at random. Strip it; what the
+# user wrote next to it (if anything) is the request.
+TASK_LIST_RE = re.compile(r"\[Your active task list was preserved across context compression\](?:[ \t]*\n[ \t]*- \[.\][^\n]*)*")
+SKILLS_PRUNED_RE = re.compile(r"[ \t]*\[Skills pruned during compression[^\n]*\][ \t]*\n[^\n]*")
+TASK_LINE_RE = re.compile(r"^[ \t]*- \[.\]\s*(?:[\w.#-]{1,12}\.\s+)?(.*?)\s*\((?:in_progress|pending|completed)\)\s*$", re.M)
+
+def strip_task_list_notice(text: str) -> tuple[str, str | None]:
+    """(text without the compression notice, the preserved task list as plain lines), or (text, None) if absent."""
+    m = TASK_LIST_RE.search(text)
+    if not m:
+        return text, None
+    tasks = "; ".join(t for t in TASK_LINE_RE.findall(m.group(0)) if t) or m.group(0)
+    return SKILLS_PRUNED_RE.sub("", TASK_LIST_RE.sub("", text, count=1), count=1).strip(), tasks
 
 def unwrap_skill_invocation(text: str) -> tuple[bool, str]:
     """(is_skill_invocation, the request that came with it). The request is "" for a bare invocation."""
@@ -660,6 +678,15 @@ async def route_request(messages: list, client_ip: str = "", reasoning_effort: s
             if tier != "routine":
                 conv_set(conv, tier)
             return {**d, "tier": tier, "src": "rule", "reason": "skill_invocation", "prompt": "[skill invocation]"}
+        d["prompt"] = last_user[:60]
+    last_user, task_list = strip_task_list_notice(last_user)
+    if task_list is not None:
+        stats["compression_notice"] += 1
+        if not last_user.strip():  # the notice alone: the work goes on at the conversation's tier
+            previous = conv_last_tier(conv)
+            if previous:
+                return {**d, "tier": previous, "src": "inherit", "reason": "compression_notice", "prompt": "[compression notice]"}
+            last_user = task_list  # no tier yet (first message of a compacted conversation): judge the preserved tasks
         d["prompt"] = last_user[:60]
     if any(marker in last_user for marker in UNCLASSIFIED_CHAT_MARKERS) or last_user.lstrip().startswith(UNCLASSIFIED_CHAT_PREFIXES):
         return {**d, "tier": "chat", "src": "background"}
