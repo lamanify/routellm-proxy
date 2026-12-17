@@ -47,6 +47,16 @@ TRUNCATION_TIER = os.environ.get("TRUNCATION_TIER", "think")
 # Nexus combo named here (e.g. an eco-tier model at the same effort) without classifying. Empty = off.
 CRON_MARKER = "[IMPORTANT: You are running as a scheduled cron job"
 CRON_COMBO = os.environ.get("CRON_COMBO", "cron").strip()
+# Hermes wraps a skill invocation (a user's /skill command or a cron job that loads skills) as
+#   [IMPORTANT: The user has invoked the "<name>" skill, ...]\n\n<whole skill file, 10-25k chars>
+#   [\n\nThe user has provided the following instruction alongside the skill invocation: <the real request>]
+# The request is the text after that last separator; classifying the message as it arrives judged the skill
+# file instead (live replay: 56 of 2,528 messages, mostly cron jobs, routed at random and, because the cron
+# banner is no longer at the start, never reaching the cron combo). A bare invocation with nothing after the
+# skill file carries no words to judge: it runs the skill's procedure on SKILL_INVOCATION_TIER.
+SKILL_INVOKE_RE = re.compile(r'^\s*\[IMPORTANT: The user has invoked the "[^"\n]{1,120}" skill, indicating they want you to follow')
+SKILL_INSTRUCTION_MARK = "The user has provided the following instruction alongside the skill invocation:"
+SKILL_INVOCATION_TIER = os.environ.get("SKILL_INVOCATION_TIER", "chat")
 # Hermes compaction handoff markers (agent/context_compressor.py) that start a compacted session.
 COMPACTION_PREFIXES = ("[CONTEXT COMPACTION", "[PRIOR CONTEXT")
 # Meta's Model API (Muse Ember) only reuses a cached prompt prefix when the request carries a
@@ -237,7 +247,7 @@ async def lifespan(_: FastAPI):
             task.cancel()
         await http.aclose()
 
-app = FastAPI(title="RouteLLM Proxy", version="1.10.0", lifespan=lifespan)
+app = FastAPI(title="RouteLLM Proxy", version="1.10.1", lifespan=lifespan)
 
 def clean_headers(headers: httpx.Headers) -> dict:
     return {k: v for k, v in headers.items() if k.lower() not in HOP_BY_HOP}
@@ -439,6 +449,13 @@ def apply_prompt_cache_key(body: dict) -> str | None:
         body["prompt_cache_key"] = key
     return key
 
+def unwrap_skill_invocation(text: str) -> tuple[bool, str]:
+    """(is_skill_invocation, the request that came with it). The request is "" for a bare invocation."""
+    if not SKILL_INVOKE_RE.match(text):
+        return False, text
+    i = text.rfind(SKILL_INSTRUCTION_MARK)  # the last one: Hermes appends it after the skill file
+    return True, text[i + len(SKILL_INSTRUCTION_MARK):].strip() if i >= 0 else ""
+
 def conv_last_tier(conv: str) -> str | None:
     entry = conv_state.get(conv)
     if entry and time.time() - entry[1] < CONV_TTL:
@@ -634,6 +651,16 @@ async def route_request(messages: list, client_ip: str = "", reasoning_effort: s
          "input_chars": len(last_user)}
     if not last_user.strip():
         return d
+    is_skill, last_user = unwrap_skill_invocation(last_user)
+    if is_skill:
+        stats["skill_invocation"] += 1
+        if not last_user.strip():  # bare invocation: nothing to judge but the skill file itself
+            previous = conv_last_tier(conv)
+            tier = max((t for t in (previous, SKILL_INVOCATION_TIER) if t in TIERS), key=TIERS.index, default=DEFAULT_TIER)
+            if tier != "routine":
+                conv_set(conv, tier)
+            return {**d, "tier": tier, "src": "rule", "reason": "skill_invocation", "prompt": "[skill invocation]"}
+        d["prompt"] = last_user[:60]
     if any(marker in last_user for marker in UNCLASSIFIED_CHAT_MARKERS) or last_user.lstrip().startswith(UNCLASSIFIED_CHAT_PREFIXES):
         return {**d, "tier": "chat", "src": "background"}
     if CRON_COMBO and last_user.lstrip().startswith(CRON_MARKER):

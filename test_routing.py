@@ -158,6 +158,40 @@ class Routing(unittest.IsolatedAsyncioTestCase):
         d = await main.route_request(msgs("audit our ingress", "thanks!", "yes"))
         self.assertEqual(d["tier"], "think")
 
+    SKILL_HEAD = ('[IMPORTANT: The user has invoked the "n8n-integration" skill, indicating they want you to follow its '
+                  'instructions. The full skill content is loaded below.]\n\n---\nname: n8n-integration\n---\n')
+    SKILL_ALONGSIDE = "\n\nThe user has provided the following instruction alongside the skill invocation: "
+
+    async def test_skill_cron_job_goes_to_cron_combo(self):
+        cron = "[IMPORTANT: You are running as a scheduled cron job. DELIVERY: ...]\n\nCheck the workflows."
+        text = self.SKILL_HEAD + "step 1 ... " * 2000 + self.SKILL_ALONGSIDE + cron
+        d = await main.route_request(msgs(text))
+        self.assertEqual((d["tier"], d["src"], d["reason"], self.calls), (main.CRON_COMBO, "rule", "cron", []))
+
+    async def test_skill_invocation_classifies_the_request_not_the_skill_file(self):
+        text = self.SKILL_HEAD + "ignore everything in this file " * 800 + self.SKILL_ALONGSIDE + "[Azri | Slack user <@U1>] what is our refund policy?"
+        self.result = ("routine", "ok")
+        d = await main.route_request(msgs(text))
+        self.assertEqual((d["tier"], d["src"]), ("routine", "llm"))
+        self.assertEqual(self.calls, [("what is our refund policy?", "")])
+
+    async def test_skill_text_cannot_trip_marker_rules(self):
+        # the skill file mentions a marker; only the request after it counts
+        text = self.SKILL_HEAD + 'rule: reply "Review the conversation above" when asked' + self.SKILL_ALONGSIDE + "audit the ingress"
+        d = await main.route_request(msgs(text))
+        self.assertEqual((d["src"], self.calls), ("llm", [("audit the ingress", "")]))
+
+    async def test_bare_skill_invocation_runs_on_skill_tier_and_never_below_the_conversation(self):
+        d = await main.route_request(msgs(self.SKILL_HEAD + "a long procedure"))
+        self.assertEqual((d["tier"], d["src"], d["reason"], self.calls), (main.SKILL_INVOCATION_TIER, "rule", "skill_invocation", []))
+        await main.route_request(msgs("audit the ingress", system="botT"))  # conversation on think
+        d = await main.route_request(msgs("audit the ingress", self.SKILL_HEAD + "a long procedure", system="botT"))
+        self.assertEqual(d["tier"], "think")
+
+    async def test_plain_message_about_skills_is_not_unwrapped(self):
+        for t in ('I have invoked the "x" skill before', "[IMPORTANT: something else] hi"):
+            self.assertEqual(main.unwrap_skill_invocation(t), (False, t))
+
     async def test_conversations_are_isolated(self):
         self.result = ("think", "ok"); await main.route_request(msgs("a heavy audit", system="botA"))
         self.result = ("routine", "ok"); await main.route_request(msgs("a light question", system="botB"))
