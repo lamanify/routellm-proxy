@@ -8,15 +8,20 @@ from fastapi.responses import StreamingResponse, Response, JSONResponse
 UPSTREAM = os.environ.get("UPSTREAM_BASE_URL", "https://nexus.assistant.lamanify.com/v1").rstrip("/")
 NEXUS_KEY = os.environ.get("NEXUS_API_KEY", "")
 ROUTER_MODEL = os.environ.get("ROUTER_MODEL", "CLD/cf/@cf/meta/llama-3.1-8b-instruct-fp8-fast")
-# Primary classifier: Jev (TypeSafe decisions model) via OpenRouter's decisions endpoint. One request asks the
-# tier question twice with the options in opposite orders (Jev leans toward the first option, so the two answers
-# are averaged) and whether the message only continues the previous task. Jev errors fall back to the
-# ROUTER_MODEL LLM, and so do answers below JEV_MIN_CONFIDENCE (0 = never: on real Slack traffic Jev's unsure
-# answers were right more often than the LLM's). Without OPENROUTER_API_KEY the LLM classifier is used alone.
+# Primary classifier: Jev 1.16 (TypeSafe System One LTSafe model) via OpenRouter's GA Decisions API.
+# Uses a single ordered Score question across routine < chat < think (TypeSafe's recommended primitive for
+# ordered effort rubrics, avoiding duplicated Choice criteria) plus a parallel Noul question for bare
+# continuations. Jev retries once after a short backoff on 429/529, then falls back to ROUTER_MODEL LLM on
+# errors or answers below JEV_MIN_CONFIDENCE (0 = never). Without OPENROUTER_API_KEY the LLM runs alone.
 OPENROUTER_KEY = os.environ.get("OPENROUTER_API_KEY", "")
-JEV_MODEL = os.environ.get("JEV_MODEL", "typesafe/jev-1.14")
-JEV_URL = os.environ.get("JEV_URL", "https://openrouter.ai/api/alpha/decisions")
+JEV_MODEL = os.environ.get("JEV_MODEL", "typesafe/jev-1.16")
+JEV_URL = os.environ.get("JEV_URL", "https://openrouter.ai/api/v1/decisions")
 JEV_MIN_CONFIDENCE = float(os.environ.get("JEV_MIN_CONFIDENCE", "0"))
+# Probability gate for routing down to routine (TypeSafe probability-routing pattern: require higher certainty
+# for the risky downward route; a borderline routine/chat split stays on chat). Set to 0 to disable.
+JEV_ROUTINE_MIN_PROB = float(os.environ.get("JEV_ROUTINE_MIN_PROB", "0.6"))
+# Brief backoff before one retry on 429 Too Many Requests / 529 Overloaded (TypeSafe API error guidance).
+JEV_RETRY_DELAY = float(os.environ.get("JEV_RETRY_DELAY", "0.25"))
 # A message Jev rates at least this likely to be a bare continuation ("ya", "option 2", a value the agent asked
 # for) keeps the conversation's last tier, like the prefilter's continuation words.
 JEV_CONTINUATION = float(os.environ.get("JEV_CONTINUATION", "0.7"))
@@ -201,10 +206,10 @@ JEV_CRITERIA = {
                      "build a new pricing page from this brief", "kenapa page checkout error? check dan betulkan"],
     },
 }
+# Ordered Score levels (0=routine, 1=chat, 2=think) with uniform structured fields per TypeSafe's Score docs.
+JEV_SCORE_CRITERIA = [{"level": t, **JEV_CRITERIA[t]} for t in TIERS]
 JEV_QUESTIONS = {
-    "route": {"type": "choice", "instructions": JEV_INSTRUCTIONS, "criteria": JEV_CRITERIA},
-    "route_reversed": {"type": "choice", "instructions": JEV_INSTRUCTIONS,
-                       "criteria": dict(reversed(list(JEV_CRITERIA.items())))},
+    "route": {"type": "score", "instructions": JEV_INSTRUCTIONS, "criteria": JEV_SCORE_CRITERIA},
     "continuation": {
         "type": "noul",
         "instructions": "Is the `request` only a short reply that lets the assistant carry on with its previous task, "
@@ -247,7 +252,7 @@ async def lifespan(_: FastAPI):
             task.cancel()
         await http.aclose()
 
-app = FastAPI(title="RouteLLM Proxy", version="1.10.2", lifespan=lifespan)
+app = FastAPI(title="RouteLLM Proxy", version="1.11.0", lifespan=lifespan)
 
 def clean_headers(headers: httpx.Headers) -> dict:
     return {k: v for k, v in headers.items() if k.lower() not in HOP_BY_HOP}
@@ -518,32 +523,53 @@ def jev_state(instruction: str, context: str) -> dict:
             context[:head] + " ... " + context[-(CONTEXT_CHARS - head - 5):])
     return state
 
+JEV_RETRY_STATUSES = (429, 529)
+
 async def jev_call(instruction: str, context: str) -> tuple[str | None, float, str]:
     """One Jev request. Returns (route, confidence, "ok" or "continuation") or (None, 0.0, reason)."""
-    try:
-        resp = await http.post(
-            JEV_URL,
-            headers={"Authorization": f"Bearer {OPENROUTER_KEY}", "Content-Type": "application/json"},
-            json={"model": JEV_MODEL, "state": jev_state(instruction, context), "questions": JEV_QUESTIONS},
-            timeout=CLASSIFIER_TIMEOUT,
-        )
-    except httpx.TimeoutException:
-        return None, 0.0, "jev_timeout"
-    except httpx.HTTPError as e:
-        return None, 0.0, f"jev_transport_{type(e).__name__}"
-    if resp.status_code != 200:
-        return None, 0.0, f"jev_http_{resp.status_code}"
+    payload = {"model": JEV_MODEL, "state": jev_state(instruction, context), "questions": JEV_QUESTIONS}
+    headers = {"Authorization": f"Bearer {OPENROUTER_KEY}", "Content-Type": "application/json"}
+    resp = None
+    for attempt in range(2):
+        try:
+            resp = await http.post(JEV_URL, headers=headers, json=payload, timeout=CLASSIFIER_TIMEOUT)
+        except httpx.TimeoutException:
+            return None, 0.0, "jev_timeout"
+        except httpx.HTTPError as e:
+            return None, 0.0, f"jev_transport_{type(e).__name__}"
+        if resp.status_code in JEV_RETRY_STATUSES and attempt == 0:
+            stats[f"jev_retry_{resp.status_code}"] += 1
+            if JEV_RETRY_DELAY > 0:
+                await asyncio.sleep(JEV_RETRY_DELAY)
+            continue
+        break
+    if resp is None or resp.status_code != 200:
+        return None, 0.0, f"jev_http_{resp.status_code if resp is not None else 0}"
     try:
         answers = resp.json()["answers"]
-        ps = [answers[q]["probabilities"] for q in ("route", "route_reversed")]
-        probs = {t: sum(float(p.get(t) or 0.0) for p in ps) / len(ps) for t in TIERS}
+        route_ans = answers["route"]
+        raw_probs = route_ans["probabilities"]
+        if isinstance(raw_probs, dict):
+            probs = {t: float(raw_probs.get(str(i)) if str(i) in raw_probs else (raw_probs.get(t) or 0.0))
+                     for i, t in enumerate(TIERS)}
+        elif isinstance(raw_probs, list) and len(raw_probs) == len(TIERS):
+            probs = {t: float(raw_probs[i] or 0.0) for i, t in enumerate(TIERS)}
+        else:
+            return None, 0.0, "jev_invalid"
         follows = float((answers.get("continuation") or {}).get("noul") or 0.0)
+        raw_conf = route_ans.get("confidence")
     except (ValueError, KeyError, TypeError, AttributeError):
         return None, 0.0, "jev_invalid"
     route = max(TIERS, key=lambda t: (probs[t], TIERS.index(t)))  # a tie goes to the higher tier
     if probs[route] <= 0:
         return None, 0.0, "jev_invalid_route"
-    confidence = (probs[route] - 1 / len(TIERS)) / (1 - 1 / len(TIERS))  # TypeSafe's Choice confidence
+    if route == "routine" and probs["routine"] < JEV_ROUTINE_MIN_PROB:
+        stats["jev_routine_gated"] += 1
+        route = "chat"
+    try:
+        confidence = float(raw_conf) if raw_conf is not None else (probs[route] - 1 / len(TIERS)) / (1 - 1 / len(TIERS))
+    except (ValueError, TypeError):
+        confidence = (probs[route] - 1 / len(TIERS)) / (1 - 1 / len(TIERS))
     return route, confidence, "continuation" if follows >= JEV_CONTINUATION else "ok"
 
 async def classifier_call(instruction: str, context: str) -> tuple[str | None, str]:

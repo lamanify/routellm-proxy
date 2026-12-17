@@ -368,26 +368,31 @@ if __name__ == "__main__":
 
 
 class FakeResp:
-    def __init__(self, data): self.data, self.status_code = data, 200
+    def __init__(self, data, status_code=200): self.data, self.status_code = data, status_code
     def json(self): return self.data
 
 class FakeHTTP:
-    def __init__(self, data): self.data, self.sent = data, []
+    def __init__(self, data, statuses=None):
+        self.data, self.statuses, self.sent = data, list(statuses or []), []
     async def post(self, url, headers=None, json=None, timeout=None):
         self.sent.append(json)
-        return FakeResp(self.data)
+        code = self.statuses.pop(0) if self.statuses else 200
+        return FakeResp(self.data, status_code=code)
 
-def jev_answers(route, reversed_route, follows=0.0):
-    return {"answers": {"route": {"probabilities": route}, "route_reversed": {"probabilities": reversed_route},
-                        "continuation": {"noul": follows}}}
+def jev_answers(route, follows=0.0, confidence=None):
+    route_ans = {"probabilities": route}
+    if confidence is not None:
+        route_ans["confidence"] = confidence
+    return {"answers": {"route": route_ans, "continuation": {"noul": follows}}}
 
 class JevRequest(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
-        self.saved_http = getattr(main, "http", None)
+        self.saved = (getattr(main, "http", None), main.JEV_ROUTINE_MIN_PROB, main.JEV_RETRY_DELAY)
+        main.JEV_RETRY_DELAY = 0.0
     def tearDown(self):
-        main.http = self.saved_http
+        main.http, main.JEV_ROUTINE_MIN_PROB, main.JEV_RETRY_DELAY = self.saved
     async def test_request_shape(self):
-        main.http = fake = FakeHTTP(jev_answers({"chat": 1}, {"chat": 1}))
+        main.http = fake = FakeHTTP(jev_answers({"0": 0.0, "1": 1.0, "2": 0.0}, confidence=1.0))
         await main.jev_call("fix it", "")
         await main.jev_call("fix it", "a" * 400 + "b" * 2000)
         s1, s2 = fake.sent[0]["state"], fake.sent[1]["state"]
@@ -395,21 +400,41 @@ class JevRequest(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(s2["replying_to"].startswith("a") and s2["replying_to"].endswith("b"))
         self.assertLessEqual(len(s2["replying_to"]), main.CONTEXT_CHARS)
         q = fake.sent[0]["questions"]
-        self.assertEqual(list(q["route"]["criteria"]), ["routine", "chat", "think"])
-        self.assertEqual(list(q["route_reversed"]["criteria"]), ["think", "chat", "routine"])
-    async def test_orders_are_averaged_and_a_tie_goes_up(self):
-        main.http = FakeHTTP(jev_answers({"routine": 0.6, "chat": 0.4, "think": 0}, {"think": 0, "chat": 0.8, "routine": 0.2}))
+        self.assertEqual(q["route"]["type"], "score")
+        self.assertEqual([lvl["level"] for lvl in q["route"]["criteria"]], ["routine", "chat", "think"])
+        self.assertNotIn("route_reversed", q)
+        self.assertEqual(q["continuation"]["type"], "noul")
+    async def test_score_probabilities_and_tie_goes_up(self):
+        main.http = FakeHTTP(jev_answers({"0": 0.1, "1": 0.7, "2": 0.2}, confidence=0.55))
         route, confidence, reason = await main.jev_call("x", "")
-        self.assertEqual((route, reason), ("chat", "ok")); self.assertAlmostEqual(confidence, 0.4)
-        main.http = FakeHTTP(jev_answers({"routine": 0.5, "chat": 0.5}, {"chat": 0.5, "routine": 0.5}))
+        self.assertEqual((route, reason), ("chat", "ok")); self.assertAlmostEqual(confidence, 0.55)
+        main.http = FakeHTTP(jev_answers({"0": 0.5, "1": 0.5, "2": 0.0}))
         self.assertEqual((await main.jev_call("x", ""))[0], "chat")
+    async def test_routine_probability_gate_promotes_borderline_to_chat(self):
+        main.JEV_ROUTINE_MIN_PROB = 0.6
+        main.http = FakeHTTP(jev_answers({"0": 0.52, "1": 0.48, "2": 0.0}, confidence=0.28))
+        route, _, _ = await main.jev_call("maybe lookup?", "")
+        self.assertEqual(route, "chat")
+        main.http = FakeHTTP(jev_answers({"0": 0.75, "1": 0.25, "2": 0.0}, confidence=0.62))
+        route, _, _ = await main.jev_call("thanks!", "")
+        self.assertEqual(route, "routine")
+    async def test_retry_once_on_429_and_529(self):
+        main.http = fake = FakeHTTP(jev_answers({"0": 0.0, "1": 0.0, "2": 1.0}, confidence=1.0), statuses=[429, 200])
+        route, conf, reason = await main.jev_call("audit everything", "")
+        self.assertEqual((route, conf, reason), ("think", 1.0, "ok"))
+        self.assertEqual(len(fake.sent), 2)
+        main.http = fake = FakeHTTP(jev_answers({"0": 0.0, "1": 1.0, "2": 0.0}, confidence=0.9), statuses=[529, 529])
+        self.assertEqual(await main.jev_call("explain", ""), (None, 0.0, "jev_http_529"))
+        self.assertEqual(len(fake.sent), 2)
     async def test_continuation(self):
-        main.http = FakeHTTP(jev_answers({"routine": 1}, {"routine": 1}, follows=0.9))
+        main.http = FakeHTTP(jev_answers({"0": 1.0, "1": 0.0, "2": 0.0}, follows=0.9, confidence=1.0))
         self.assertEqual(await main.jev_call("option 2", ""), ("routine", 1.0, "continuation"))
-        main.http = FakeHTTP(jev_answers({"routine": 1}, {"routine": 1}, follows=0.5))
+        main.http = FakeHTTP(jev_answers({"0": 1.0, "1": 0.0, "2": 0.0}, follows=0.5, confidence=1.0))
         self.assertEqual((await main.jev_call("option 2", ""))[2], "ok")
     async def test_malformed_answer(self):
-        main.http = FakeHTTP({"answers": {"route": {"probabilities": {"chat": 1}}}})
+        main.http = FakeHTTP({"answers": {"route": {"probabilities": "bad"}}})
+        self.assertEqual(await main.jev_call("x", ""), (None, 0.0, "jev_invalid"))
+        main.http = FakeHTTP({"answers": {}})
         self.assertEqual(await main.jev_call("x", ""), (None, 0.0, "jev_invalid"))
 
 class TestLamanifyTruncationAndTimeout(unittest.TestCase):
