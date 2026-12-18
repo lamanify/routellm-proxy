@@ -644,3 +644,31 @@ class ModelsList(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(main.request_reasoning_effort({"reasoning_effort": "low"}), "low")
         self.assertEqual(main.request_reasoning_effort({"reasoning": {"effort": "high"}}), "high")
+
+
+class WorkerTier(unittest.TestCase):
+    def msgs(self, goal):
+        return [{"role": "system", "content": "You are a subagent."}, {"role": "user", "content": goal}]
+
+    def test_code_tag_picks_worker_code(self):
+        self.assertEqual(main.worker_tier(self.msgs("[tier: code] Fix the PHP fatal in single-solution.php")), "worker-code")
+        self.assertEqual(main.worker_tier(self.msgs("  [Tier:CODE]\nEdit header.php")), "worker-code")
+
+    def test_tag_on_a_later_line_near_the_start(self):
+        self.assertEqual(main.worker_tier(self.msgs("Goal for this step\n[tier: code] edit the template")), "worker-code")
+
+    def test_no_or_unknown_tag_keeps_worker(self):
+        self.assertIsNone(main.worker_tier(self.msgs("Crawl the 12 service pages and list broken links")))
+        self.assertIsNone(main.worker_tier(self.msgs("[tier: lite] fetch the sitemap")))
+        self.assertIsNone(main.worker_tier(self.msgs("Mention of [tier: code] mid-sentence is not a tag")))
+
+    def test_tag_far_down_is_ignored(self):
+        self.assertIsNone(main.worker_tier(self.msgs("x" * 600 + "\n[tier: code] late")))
+
+    def test_multimodal_goal(self):
+        goal = [{"type": "text", "text": "[tier: code] fix the CSS in this screenshot"}, {"type": "image_url", "image_url": {"url": "data:,"}}]
+        self.assertEqual(main.worker_tier(self.msgs(goal)), "worker-code")
+
+    def test_only_first_user_message_counts(self):
+        m = self.msgs("Check the footer") + [{"role": "assistant", "content": "ok"}, {"role": "user", "content": "[tier: code] x"}]
+        self.assertIsNone(main.worker_tier(m))

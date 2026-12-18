@@ -72,6 +72,23 @@ COMPACTION_PREFIXES = ("[CONTEXT COMPACTION", "[PRIOR CONTEXT")
 # PROMPT_CACHE_KEY=0 turns this off.
 PROMPT_CACHE_KEY = os.environ.get("PROMPT_CACHE_KEY", "1").strip().lower() not in ("0", "false", "off", "")
 PROMPT_CACHE_KEY_CHARS = int(os.environ.get("PROMPT_CACHE_KEY_CHARS", "1000"))
+# Hermes sub-agents all request one combo (delegation.model, "worker") and Hermes has no per-task model choice.
+# The lead picks a stronger tier for one task by starting its goal (the child's first user message) with a tag,
+# e.g. "[tier: code] Fix the PHP fatal in single-solution.php". WORKER_TIERS maps tag -> Nexus combo
+# ("code=worker-code,..."); an unknown or missing tag keeps the requested combo. WORKER_TIERS="" turns this off.
+WORKER_TIER_MODEL = os.environ.get("WORKER_TIER_MODEL", "worker").strip()
+WORKER_TIERS = {k.strip().lower(): v.strip() for k, _, v in
+                (pair.partition("=") for pair in os.environ.get("WORKER_TIERS", "code=worker-code").split(","))
+                if k.strip() and v.strip()}
+WORKER_TAG_RE = re.compile(r"(?:^|\n)[ \t]*\[tier:[ \t]*([a-z][a-z-]{0,20})[ \t]*\]", re.I)
+
+
+def worker_tier(messages: list) -> str | None:
+    """Combo named by a [tier: x] tag at the start of a line in the first 500 chars of the first user message."""
+    first = next((message_text(m) for m in messages if isinstance(m, dict) and m.get("role") == "user"), "")
+    match = WORKER_TAG_RE.search(first[:500])
+    return WORKER_TIERS.get(match.group(1).lower()) if match else None
+
 
 
 def request_chars(body: dict) -> int:
@@ -1013,7 +1030,12 @@ async def chat_completions(request: Request):
                    route_reason=d["reason"] if d["src"] != "fallback" else None, classify_ms=d["classify_ms"], input_chars=d["input_chars"], prompt=d["prompt"])
         body["model"] = chosen
     else:
-        rec.update(tier=model_req, route_src="explicit")
+        tier = model_req
+        if WORKER_TIERS and model_req == WORKER_TIER_MODEL:
+            picked = worker_tier(body.get("messages") or [])
+            if picked:
+                body["model"] = tier = picked
+        rec.update(tier=tier, route_src="explicit")
     latency_ms = rec.get("classify_ms", 0.0)
     rec["cache_key"] = apply_prompt_cache_key(body)
 
