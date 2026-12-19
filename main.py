@@ -84,8 +84,15 @@ WORKER_TAG_RE = re.compile(r"(?:^|\n)[ \t]*\[tier:[ \t]*([a-z][a-z-]{0,20})[ \t]
 
 
 def worker_tier(messages: list) -> str | None:
-    """Combo named by a [tier: x] tag at the start of a line in the first 500 chars of the first user message."""
+    """Combo named by a [tier: x] tag at the start of a line in the first 500 chars of the goal.
+
+    The goal is the first user message, or, from Hermes v1.0.4 on, the part after "TASK:" when the
+    parent sent a context (the child's message is then "CONTEXT:\n<context>\n\nTASK:\n<goal>")."""
     first = next((message_text(m) for m in messages if isinstance(m, dict) and m.get("role") == "user"), "")
+    if first.startswith("CONTEXT:\n"):
+        cut = first.rfind("\n\nTASK:\n")
+        if cut >= 0:
+            first = first[cut + len("\n\nTASK:\n"):]
     match = WORKER_TAG_RE.search(first[:500])
     return WORKER_TIERS.get(match.group(1).lower()) if match else None
 
@@ -269,7 +276,7 @@ async def lifespan(_: FastAPI):
             task.cancel()
         await http.aclose()
 
-app = FastAPI(title="RouteLLM Proxy", version="1.11.0", lifespan=lifespan)
+app = FastAPI(title="RouteLLM Proxy", version="1.12.1", lifespan=lifespan)
 
 def clean_headers(headers: httpx.Headers) -> dict:
     return {k: v for k, v in headers.items() if k.lower() not in HOP_BY_HOP}

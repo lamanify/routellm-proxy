@@ -669,6 +669,12 @@ class WorkerTier(unittest.TestCase):
         goal = [{"type": "text", "text": "[tier: code] fix the CSS in this screenshot"}, {"type": "image_url", "image_url": {"url": "data:,"}}]
         self.assertEqual(main.worker_tier(self.msgs(goal)), "worker-code")
 
+    def test_hermes_v1_context_then_task(self):
+        ctx = "CONTEXT:\n" + ("Read /opt/data/artifacts/x.md and the brief. " * 30) + "\n\nTASK:\n"
+        self.assertEqual(main.worker_tier(self.msgs(ctx + "[tier: code] Fix the PHP fatal in header.php")), "worker-code")
+        self.assertIsNone(main.worker_tier(self.msgs(ctx + "Crawl the service pages and list broken links")))
+        self.assertIsNone(main.worker_tier(self.msgs("CONTEXT:\n[tier: code] in the context only\n\nTASK:\nCheck the footer")))
+
     def test_only_first_user_message_counts(self):
         m = self.msgs("Check the footer") + [{"role": "assistant", "content": "ok"}, {"role": "user", "content": "[tier: code] x"}]
         self.assertIsNone(main.worker_tier(m))
