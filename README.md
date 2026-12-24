@@ -42,6 +42,7 @@ Responses carry `X-RouteLLM-Choice|Source|Latency|Attempts|Model`.
 | `MODELS_CACHE_TTL` | 300 s | background refresh interval of the `/v1/models` copy |
 | `MODELS_SLIM` / `MODELS_EXTRA` / `AUTO_CONTEXT_LENGTH` | 1 / "" / 200000 | `0` = list every Nexus model; extra comma-separated ids to keep; context length reported for `auto` |
 | `FIRST_TOKEN_TIMEOUT`, `STALL_RETRIES`, `HEDGE_AFTER`, `STREAM_READ_TIMEOUT` | 60 / 2 / 15 / 180 | upstream stall handling |
+| `RUNAWAY_GUARD` | 1 | stops a stream whose text or tool call became blanks or one repeated fragment, with an error Hermes retries (`stats.runaway_stopped`, `"runaway"` in the request line); `0` = off |
 | `TURSO_URL`, `TURSO_AUTH_TOKEN` | | classification telemetry |
 | `WORKER_TIER_MODEL` / `WORKER_TIERS` | worker / `code=worker-code` | a request for `worker` whose first user message starts a line with `[tier: code]` (within 500 chars) goes to `worker-code`; `""` = off |
 

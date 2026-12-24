@@ -363,6 +363,52 @@ class JevClassifier(unittest.IsolatedAsyncioTestCase):
         self.use(("think", 0.99, "ok"), ("chat", "ok"))
         self.assertEqual(await REAL_CLASSIFIER_CALL("x", ""), ("chat", "ok"))
 
+def sse(delta):
+    return b"data: " + main.json.dumps({"choices": [{"index": 0, "delta": delta}]}).encode() + b"\n\n"
+
+def args(text, index=0):
+    return sse({"tool_calls": [{"index": index, "function": {"arguments": text}}]})
+
+class Runaway(unittest.TestCase):
+    def fed(self, chunks):
+        """How many chunks passed before the guard stopped, and why."""
+        guard = main.RunawayGuard()
+        for n, c in enumerate(chunks):
+            stuck = guard.feed(c)
+            if stuck:
+                return n, stuck
+        self.assertFalse(guard.broken)
+        return None
+    def test_blanks_stop_early(self):
+        n, why = self.fed([args('{"todos": [')] + [args("  ")] * 5000)
+        self.assertEqual(why, "tool_call")
+        self.assertLess(n, 1300)
+    def test_repeated_fragments_stop(self):
+        for unit in (") ", " now", "/skills/..", "\\n", "the same line of text, once more and again. "):
+            self.assertIsNotNone(self.fed([args("print(1)")] + [args(unit)] * 5000), unit)
+        self.assertEqual(self.fed([sse({"content": "ha "})] * 5000)[1], "content")
+    def test_real_output_passes(self):
+        with open(main.__file__, encoding="utf-8") as f:
+            code = f.read()
+        self.assertIsNone(self.fed([args(main.json.dumps(code)[i:i + 7]) for i in range(0, len(code), 7)]))
+        rows = "".join(f"| {i} | client {i * 37 % 101} | {i * 7919 % 9973} | paid |\n" for i in range(2000))
+        self.assertIsNone(self.fed([sse({"content": rows[i:i + 9]}) for i in range(0, len(rows), 9)]))
+    def test_short_blank_runs_and_other_calls_pass(self):
+        self.assertIsNone(self.fed([args(" " * 1000), args("x"), args(" " * 1000)]))
+        self.assertIsNone(self.fed([args(" " * 900, i) for i in range(20)]))
+    def test_split_lines_and_unknown_shapes(self):
+        raw = args("  ") * 5000
+        self.assertIsNotNone(self.fed([raw[i:i + 50] for i in range(0, len(raw), 50)]))
+        guard = main.RunawayGuard()
+        self.assertIsNone(guard.feed(b'data: {"delta": \n'))
+        self.assertTrue(guard.broken)
+    def test_switch_off(self):
+        main.RUNAWAY_GUARD = False
+        try:
+            self.assertIsNone(self.fed([args("  ")] * 5000))
+        finally:
+            main.RUNAWAY_GUARD = True
+
 if __name__ == "__main__":
     unittest.main()
 

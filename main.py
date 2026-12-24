@@ -1,4 +1,4 @@
-import os, re, json, time, asyncio, hashlib, httpx
+import os, re, json, time, asyncio, hashlib, zlib, httpx
 from collections import Counter, OrderedDict
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
@@ -109,6 +109,68 @@ def request_chars(body: dict) -> int:
             total += sum(len(p.get("text") or "") for p in c if isinstance(p, dict))
     return total
 
+
+# lamanify:runaway-guard. A model sometimes gets stuck inside a tool call and writes blanks or one fragment over and
+# over until Nexus cuts the stream at 900s. Replayed over ~14,600 saved Hermes tool calls (2026-12-24): real output,
+# up to 100k characters, never compressed below ~20%; every stuck call fell below 3%, and the longest run of blanks in
+# a real one was 400 characters. Size and time are no signal: healthy calls also run for minutes.
+RUNAWAY_GUARD = os.environ.get("RUNAWAY_GUARD", "1") != "0"
+RUNAWAY_WINDOW = 6000  # characters of one text or tool call that are judged together
+RUNAWAY_RATIO = 0.03
+RUNAWAY_BLANKS = 2000
+RUNAWAY_STEP = 500  # judge again after this many new characters
+
+class RunawayOutput(httpx.TransportError):
+    pass
+
+class RunawayGuard:
+    """Reads a chat.completion.chunk stream as it passes and says when the output is stuck."""
+
+    def __init__(self):
+        self.rest = b""  # the unfinished last line
+        self.seen = {}  # channel -> [tail, characters since the last check]
+        self.broken = False
+
+    def feed(self, chunk: bytes) -> str | None:
+        """The stuck channel ("content", "reasoning_content" or "tool_call"), or None. Never raises."""
+        if self.broken or not RUNAWAY_GUARD:
+            return None
+        try:
+            *lines, self.rest = (self.rest + chunk).split(b"\n")
+            for line in lines:
+                if not line.startswith(b"data:") or b'"delta"' not in line:
+                    continue
+                for choice in json.loads(line[5:]).get("choices") or []:
+                    delta, n = choice.get("delta") or {}, choice.get("index")
+                    texts = [((n, k), delta.get(k)) for k in ("content", "reasoning_content")]
+                    texts += [((n, "tool_call", t.get("index")), (t.get("function") or {}).get("arguments")) for t in delta.get("tool_calls") or []]
+                    for key, text in texts:
+                        if isinstance(text, str) and text and self.stuck(key, text):
+                            return key[1]
+        except Exception as e:  # an unknown shape must never break a healthy stream
+            self.broken = True
+            print(f"[RouteLLM] runaway guard off for this stream ({type(e).__name__})")
+        return None
+
+    def stuck(self, key: tuple, text: str) -> bool:
+        tail, new = self.seen.get(key, ("", 0))
+        tail, new = (tail + text)[-RUNAWAY_WINDOW:], new + len(text)
+        check = new >= RUNAWAY_STEP
+        self.seen[key] = (tail, 0 if check else new)
+        if not check:
+            return False
+        if len(tail) >= RUNAWAY_BLANKS and not tail[-RUNAWAY_BLANKS:].strip():
+            return True
+        raw = tail.encode("utf-8", errors="replace")
+        return len(tail) >= RUNAWAY_WINDOW and len(zlib.compress(raw, 1)) < RUNAWAY_RATIO * len(raw)
+
+def runaway_event(rec: dict, channel: str) -> bytes:
+    """Ends the stream the way Nexus does at 900s: Hermes retries "upstream connection lost" by itself."""
+    rec["runaway"] = channel
+    stats["runaway_stopped"] += 1
+    print(f"[RouteLLM] WARN stopped stuck output in {channel} (tier {rec.get('tier')}, model {rec.get('resp_model')})")
+    error = {"message": "upstream connection lost (RouteLLM stopped stuck, repeating output)", "type": "upstream_error"}
+    return b"\ndata: " + json.dumps({"error": error}).encode() + b"\n\n"
 
 def first_token_timeout(body: dict) -> float:
     if request_chars(body) >= LARGE_REQUEST_CHARS:
@@ -258,14 +320,19 @@ HOP_BY_HOP = {
 }
 
 http: httpx.AsyncClient  # shared pool (set in lifespan) so Nexus connections stay warm
+stream_http: httpx.AsyncClient  # shared pool for streaming upstream completions (lamanify:routellm-pool)
 
 @asynccontextmanager
 async def lifespan(_: FastAPI):
-    global http
+    global http, stream_http
     http = httpx.AsyncClient(
         timeout=30.0,
         limits=httpx.Limits(max_connections=100, max_keepalive_connections=20),
         transport=httpx.AsyncHTTPTransport(retries=1),  # retries connect errors only
+    )
+    stream_http = httpx.AsyncClient(
+        timeout=httpx.Timeout(connect=10.0, read=STREAM_READ_TIMEOUT, write=30.0, pool=10.0),
+        limits=httpx.Limits(max_connections=100, max_keepalive_connections=30, keepalive_expiry=120.0),
     )
     refresher = asyncio.create_task(models_refresher())
     try:
@@ -275,6 +342,7 @@ async def lifespan(_: FastAPI):
         for task in list(background):
             task.cancel()
         await http.aclose()
+        await stream_http.aclose()
 
 app = FastAPI(title="RouteLLM Proxy", version="1.12.1", lifespan=lifespan)
 
@@ -345,7 +413,7 @@ def message_text(m: dict) -> str:
 
 # Hermes-injected blocks that are not the user's words.
 MEMORY_RE = re.compile(r"<memory-context>.*?(?:</memory-context>|\Z)", re.S)
-SYSTEM_NOTE_RE = re.compile(r"\[System note.*?(?:\n\s*\n|\Z)", re.S | re.I)
+SYSTEM_NOTE_RE = re.compile(r"\[System(?: note|:).*?(?:\n\s*\n|\Z)", re.S | re.I)
 # Messages that carry no new request: system notes, delegation/iteration notices, compaction handoffs.
 NOTICE_RE = re.compile(
     r"^\s*\[(?:System\b|ASYNC DELEGATION|CONTEXT COMPACTION|STILL IN PROGRESS|Context from the interrupted"
@@ -797,7 +865,7 @@ async def route_request(messages: list, client_ip: str = "", reasoning_effort: s
 
 def start_attempt(body: dict, headers: dict, attempt: int) -> dict:
     """Start one upstream streaming attempt as a task that resolves to (chunks, first_chunk)."""
-    state = {"attempt": attempt, "client": httpx.AsyncClient(timeout=STREAM_READ_TIMEOUT), "resp": None, "t0": time.time()}
+    state = {"attempt": attempt, "client": stream_http, "resp": None, "t0": time.time()}
 
     async def first_chunk():
         req = state["client"].build_request("POST", f"{UPSTREAM}/chat/completions", json=body, headers=headers)
@@ -816,7 +884,6 @@ async def close_attempt(state: dict):
         pass
     if state["resp"] is not None:
         await state["resp"].aclose()
-    await state["client"].aclose()
 
 async def open_upstream_stream(body: dict, headers: dict):
     """Send a streaming request, retrying and hedging attempts that produce no first chunk in time.
@@ -1069,10 +1136,19 @@ async def chat_completions(request: Request):
         async def stream_generator():
             seen = first
             completed = False
+            guard = RunawayGuard()
+            guard.feed(first)
             try:
                 if first:
                     yield first
                 async for chunk in chunks:
+                    open_line = bool(guard.rest)
+                    stuck = guard.feed(chunk)
+                    if stuck:
+                        if open_line:  # finish the line the client already has half of
+                            yield chunk[:chunk.find(b"\n") + 1]
+                        yield runaway_event(rec, stuck)
+                        return
                     if rec["resp_model"] is None and len(seen) < 8192:
                         seen += chunk
                         check_model(rec, model_from_bytes(seen))
@@ -1080,7 +1156,6 @@ async def chat_completions(request: Request):
                 completed = True
             finally:
                 await resp.aclose()
-                await client.aclose()
                 finish(resp.status_code, completed=completed)
 
         resp_headers = clean_headers(resp.headers)
@@ -1109,7 +1184,15 @@ async def chat_completions(request: Request):
             return stall_error(e, chosen)
         rec.update(attempts=attempt, ttft_ms=ms_since(t_start), upstream_ttft_ms=ms_since(t_upstream))
         try:
-            raw = first + b"".join([chunk async for chunk in chunks])
+            guard, parts = RunawayGuard(), [first]
+            guard.feed(first)
+            async for chunk in chunks:
+                parts.append(chunk)
+                stuck = guard.feed(chunk)
+                if stuck:
+                    runaway_event(rec, stuck)
+                    raise RunawayOutput(stuck)
+            raw = b"".join(parts)
         except httpx.TransportError as e:
             finish(502, upstream_error=f"mid_stream_{type(e).__name__}")
             return JSONResponse(
@@ -1120,7 +1203,6 @@ async def chat_completions(request: Request):
             )
         finally:
             await resp.aclose()
-            await client.aclose()
 
         is_sse = "text/event-stream" in resp.headers.get("content-type", "")
         completion = sse_to_completion(raw) if resp.status_code == 200 and is_sse else None
