@@ -546,6 +546,35 @@ def apply_prompt_cache_key(body: dict) -> str | None:
         body["prompt_cache_key"] = key
     return key
 
+# lamanify:open-objects. A tool argument meant to hold anything ({"type": "object"}, e.g. kanban_complete's metadata)
+# leaves Hermes as an object with "properties": {} (tools/schema_sanitizer.py). Without "strict": false OpenAI applies
+# its strict rules, and then the model can only write {} there (or blanks until it is cut): every bot's metadata was
+# empty from 2026-12-09 to 2026-12-26. Only tools with such an argument are marked; the rest go through unchanged.
+def has_open_object(schema, top: bool = True) -> bool:
+    if isinstance(schema, list):
+        return any(has_open_object(s, False) for s in schema)
+    if not isinstance(schema, dict):
+        return False
+    kind = schema.get("type")
+    if (not top and (kind == "object" or isinstance(kind, list) and "object" in kind) and not schema.get("properties")
+            and schema.get("additionalProperties") is not False
+            and not any(schema.get(k) for k in ("anyOf", "oneOf", "allOf", "$ref"))):
+        return True
+    named = [s for k in ("properties", "$defs", "definitions") if isinstance(schema.get(k), dict) for s in schema[k].values()]
+    return has_open_object(named + [schema.get(k) for k in ("items", "additionalProperties", "anyOf", "oneOf", "allOf")], False)
+
+
+def relax_open_tools(body: dict) -> int:
+    """Set strict: false on function tools with an open object argument, unless the client chose. Returns how many."""
+    count = 0
+    for tool in body.get("tools") or []:
+        fn = tool.get("function") if isinstance(tool, dict) else None
+        if isinstance(fn, dict) and fn.get("strict") is None and has_open_object(fn.get("parameters")):
+            fn["strict"] = False
+            count += 1
+    return count
+
+
 # After a compaction Hermes appends a notice to the next user message (agent/context_compressor.py):
 #   [Your active task list was preserved across context compression]\n- [>] 1. <task> (in_progress)\n- [ ] 2. ...
 #   [Skills pruned during compression — reload before acting on these tasks]\n<one line: reload skill_view(...) ...>
@@ -1112,6 +1141,7 @@ async def chat_completions(request: Request):
         rec.update(tier=tier, route_src="explicit")
     latency_ms = rec.get("classify_ms", 0.0)
     rec["cache_key"] = apply_prompt_cache_key(body)
+    rec["open_tools"] = relax_open_tools(body)
 
     is_stream = rec["stream"]
     headers = {

@@ -692,6 +692,41 @@ class ModelsList(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(main.request_reasoning_effort({"reasoning": {"effort": "high"}}), "high")
 
 
+class OpenObjects(unittest.TestCase):
+    def tool(self, **props):
+        return {"type": "function", "function": {"name": "t", "parameters": {"type": "object", "properties": props, "required": []}}}
+
+    def relaxed(self, tool):
+        import copy
+        body = {"tools": [copy.deepcopy(tool)]}
+        count = main.relax_open_tools(body)
+        self.assertEqual(count, int(body["tools"][0] != tool))
+        return body["tools"][0]["function"].get("strict")
+
+    def test_an_open_argument_is_not_strict(self):
+        sent = {"type": "object", "properties": {}, "required": []}  # as Hermes sends metadata
+        for schema in (sent, {"type": "object"}, {"type": ["object", "null"], "properties": {}},
+                       {"type": "object", "additionalProperties": {"type": "string"}},
+                       {"type": "array", "items": sent}, {"anyOf": [sent, {"type": "null"}]},
+                       {"type": "object", "properties": {"inner": sent}}):
+            self.assertIs(self.relaxed(self.tool(summary={"type": "string"}, metadata=schema)), False, schema)
+
+    def test_other_tools_are_untouched(self):
+        for tool in (self.tool(), self.tool(a={"type": "string"}, b={"type": "array", "items": {"type": "string"}}),
+                     self.tool(a={"type": "object", "properties": {"x": {"type": "string"}}}),
+                     self.tool(a={"type": "object", "properties": {}, "additionalProperties": False}),
+                     self.tool(properties={"type": "string"}, type={"type": "string"}),
+                     {"type": "function", "function": {"name": "terminal"}}):
+            self.assertIsNone(self.relaxed(tool), tool)
+
+    def test_the_client_choice_wins_and_odd_bodies_pass(self):
+        tool = self.tool(metadata={"type": "object"})
+        tool["function"]["strict"] = True
+        self.assertIs(self.relaxed(tool), True)
+        for body in ({}, {"tools": None}, {"tools": ["x", {}, {"function": None}, {"function": {"parameters": "x"}}]}):
+            self.assertEqual(main.relax_open_tools(body), 0)
+
+
 class WorkerTier(unittest.TestCase):
     def msgs(self, goal):
         return [{"role": "system", "content": "You are a subagent."}, {"role": "user", "content": goal}]
